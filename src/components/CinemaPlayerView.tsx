@@ -411,13 +411,16 @@ export default function CinemaPlayerView({
     return 1;
   });
 
+  const EMPTY_SEASONS: any[] = useMemo(() => [], []);
   const seasonsList = useMemo(() => {
     const s = fetchedDetails?.seasons || passedMovieData?.seasons;
     if (Array.isArray(s) && s.length > 0) {
       return s.filter((item: any) => item.season_number > 0);
     }
-    return [];
-  }, [fetchedDetails?.seasons, passedMovieData?.seasons]);
+    return EMPTY_SEASONS;
+  }, [fetchedDetails?.seasons, passedMovieData?.seasons, EMPTY_SEASONS]);
+  const seasonsListRef = useRef<any[]>(seasonsList);
+  seasonsListRef.current = seasonsList;
 
   const [episodesList, setEpisodesList] = useState<any[]>([]);
   const [isLoadingEpisodes, setIsLoadingEpisodes] = useState(false);
@@ -442,22 +445,35 @@ export default function CinemaPlayerView({
 
       try {
         const tvState = JSON.parse(safeStorage.getItem("classico_tv_state") || "{}");
+        let changed = false;
         candidateKeys.forEach(k => {
-          tvState[k] = { season: currentSeason, episode: currentEpisode };
+          if (!tvState[k] || tvState[k].season !== currentSeason || tvState[k].episode !== currentEpisode) {
+            tvState[k] = { season: currentSeason, episode: currentEpisode };
+            changed = true;
+          }
         });
-        safeStorage.setItem("classico_tv_state", JSON.stringify(tvState));
+        if (changed) {
+          safeStorage.setItem("classico_tv_state", JSON.stringify(tvState));
+        }
 
         const savedProg = JSON.parse(safeStorage.getItem("classico_progress") || "{}");
+        let progChanged = false;
         candidateKeys.forEach(k => {
           if (!savedProg[k] || typeof savedProg[k] !== "object") {
             savedProg[k] = { id: k, type: "tv", show_progress: {} };
+            progChanged = true;
           }
-          savedProg[k].type = "tv";
-          savedProg[k].last_season_watched = currentSeason;
-          savedProg[k].last_episode_watched = currentEpisode;
+          if (savedProg[k].type !== "tv" || savedProg[k].last_season_watched !== currentSeason || savedProg[k].last_episode_watched !== currentEpisode) {
+            savedProg[k].type = "tv";
+            savedProg[k].last_season_watched = currentSeason;
+            savedProg[k].last_episode_watched = currentEpisode;
+            progChanged = true;
+          }
         });
-        safeStorage.setItem("classico_progress", JSON.stringify(savedProg));
-        window.dispatchEvent(new CustomEvent("classico_progress_updated"));
+        if (progChanged) {
+          safeStorage.setItem("classico_progress", JSON.stringify(savedProg));
+          window.dispatchEvent(new CustomEvent("classico_progress_updated"));
+        }
       } catch (e) {}
     }
   }, [isTv, currentSeason, currentEpisode, movieId, passedMovieData?.tmdbId, fetchedDetails?.tmdbId]);
@@ -473,22 +489,71 @@ export default function CinemaPlayerView({
     }));
   }, [seasonsList, fetchedDetails, passedMovieData, currentSeason]);
 
+  const explicitIsTv = Boolean(
+    isTv ||
+    String(movieId || "").includes("-tv") ||
+    (String(movieId || "").includes("-S") && String(movieId || "").includes("E")) ||
+    (passedMovieData as any)?.isTv ||
+    (passedMovieData as any)?.media_type === "tv" ||
+    (passedMovieData as any)?.genre?.includes("TV Series") ||
+    (passedMovieData?.seasons && passedMovieData.seasons.length > 0) ||
+    season !== undefined
+  );
+
   useEffect(() => {
-    if (movieId) {
-      let cleanId = String(movieId).replace(/-S\d+E\d+$/, "");
-      if ((isTv || isSeries || cleanId.endsWith("-tv")) && !cleanId.endsWith("-tv")) {
-        cleanId = `${cleanId}-tv`;
-      }
-      fetch(`/api/movie/${cleanId}`)
-        .then(res => res.json())
-        .then(data => {
-          if (data && data.success && data.movie) {
-            setFetchedDetails(data.movie);
-          }
-        })
-        .catch(err => console.error("Error fetching cinema movie details:", err));
-    }
-  }, [movieId, isTv, isSeries]);
+    setFetchedDetails(null);
+    if (!movieId) return;
+
+    const controller = new AbortController();
+    let active = true;
+
+    const baseId = String(movieId).replace(/-S\d+E\d+$/, "");
+    const cleanBase = baseId.replace(/(-tv)+$/g, "");
+    const combinedLocal = [...importedMoviesData, ...allMoviesData, ...(heroMoviesData?.heroes || [])];
+    const knownEntry = passedMovieData || combinedLocal.find((m: any) => {
+      if (!m) return false;
+      const mIsTv = Boolean(m.isTv || String(m.id || "").endsWith("-tv"));
+      if (/^\d+$/.test(cleanBase) && mIsTv !== explicitIsTv) return false;
+      return String(m.id) === baseId || String(m.id) === cleanBase || String(m.tmdbId) === cleanBase || String(m.providerIds?.Tmdb) === cleanBase;
+    });
+
+    const knownTmdb = knownEntry?.tmdbId || knownEntry?.providerIds?.Tmdb;
+    const expectedIsTv = knownEntry?.isTv !== undefined ? Boolean(knownEntry.isTv) : explicitIsTv;
+    const resolvedNumericId = knownTmdb ? String(knownTmdb).replace(/(-tv)+$/g, "") : cleanBase;
+    const fetchTarget = expectedIsTv
+      ? (resolvedNumericId.endsWith("-tv") ? resolvedNumericId : `${resolvedNumericId}-tv`)
+      : resolvedNumericId;
+    const typeHint = expectedIsTv ? "tv" : "movie";
+
+    fetch(`/api/movie/${encodeURIComponent(fetchTarget)}?type=${typeHint}`, { signal: controller.signal })
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then(data => {
+        if (!active || !data || !data.success || !data.movie) return;
+        const fetched = data.movie;
+        // Guard against TMDB ID mismatch when knownTmdb is available
+        if (knownTmdb && /^\d+$/.test(String(knownTmdb)) && fetched.tmdbId && String(fetched.tmdbId) !== String(knownTmdb)) {
+          return;
+        }
+        // Guard against Movie/TV cross-contamination when type is known
+        if (knownEntry?.isTv !== undefined && Boolean(fetched.isTv) !== Boolean(knownEntry.isTv)) {
+          return;
+        }
+        setFetchedDetails(fetched);
+      })
+      .catch(err => {
+        if (err?.name !== "AbortError") {
+          console.error("Error fetching cinema movie details:", err);
+        }
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [movieId, explicitIsTv, passedMovieData?.id, passedMovieData?.tmdbId]);
 
   useEffect(() => {
     setDetailsTab("synopsis");
@@ -508,7 +573,7 @@ export default function CinemaPlayerView({
         if (data.success && Array.isArray(data.episodes) && data.episodes.length > 0) {
           setEpisodesList(data.episodes);
         } else {
-          const seasonObj = seasonsList.find((s: any) => s.season_number === currentSeason);
+          const seasonObj = seasonsListRef.current.find((s: any) => s.season_number === currentSeason);
           const count = seasonObj?.episode_count || 10;
           setEpisodesList(Array.from({ length: count }, (_, i) => ({
             id: i + 1,
@@ -529,7 +594,7 @@ export default function CinemaPlayerView({
           stillUrl: ""
         })));
       });
-  }, [isSeries, movieId, currentSeason, fetchedDetails?.tmdbId, seasonsList]);
+  }, [isSeries, movieId, currentSeason, fetchedDetails?.tmdbId]);
 
   const [playbackInfo, setPlaybackInfo] = useState<{
     id: string;
@@ -581,14 +646,26 @@ export default function CinemaPlayerView({
   
   const matchedMovie = useMemo(() => {
     if (passedMovieData) return passedMovieData;
-    if (fetchedDetails) return fetchedDetails;
-    const cleanId = String(movieId).replace(/-tv$/, "").replace(/-S\d+E\d+$/, "");
-    const combined = [...importedMoviesData, ...allMoviesData];
-    return combined.find((m: any) => {
+    const cleanId = String(movieId || "").replace(/(-tv)+$/g, "").replace(/-S\d+E\d+$/, "");
+    if (fetchedDetails) {
+      const fClean = String(fetchedDetails.id || "").replace(/(-tv)+$/g, "");
+      if (fClean === cleanId || String(fetchedDetails.tmdbId) === cleanId) {
+        return fetchedDetails;
+      }
+    }
+    const combined = [...importedMoviesData, ...allMoviesData, ...(heroMoviesData?.heroes || [])];
+    const strictMatch = combined.find((m: any) => {
+      if (!m) return false;
       const mIsTv = Boolean(m.isTv || String(m.id || "").endsWith("-tv"));
       if (isSeries !== mIsTv) return false;
-      return m.id === movieId || m.id === cleanId || String(m.tmdbId) === cleanId;
-    }) || combined.find((m: any) => m.id === movieId || String(m.tmdbId) === cleanId);
+      return String(m.id) === movieId || String(m.id) === cleanId || String(m.tmdbId) === cleanId || String(m.providerIds?.Tmdb) === cleanId;
+    });
+    if (strictMatch) return strictMatch;
+    // Cross-type fallback ONLY for non-numeric Jellyfin IDs where type isn't encoded in the ID
+    if (!/^\d+$/.test(cleanId)) {
+      return combined.find((m: any) => m && (String(m.id) === movieId || String(m.id) === cleanId || String(m.tmdbId) === cleanId));
+    }
+    return undefined;
   }, [movieId, passedMovieData, fetchedDetails, isSeries]);
 
   const [isCurtainOpen, setIsCurtainOpen] = useState(false);
@@ -1418,14 +1495,19 @@ export default function CinemaPlayerView({
           const isNumeric = /^\d+$/.test(String(movieId || ""));
           
           // Look up the movie in passedMovieData, fetchedDetails, heroMoviesData, or combined data to get its tmdbId or imdbId
-          const cleanMovieId = String(movieId).replace(/-tv$/, "").replace(/-S\d+E\d+$/, "");
-          const heroMatch = heroMoviesData?.heroes?.find((m: any) => m.id === movieId || String(m.tmdbId) === cleanMovieId);
+          const cleanMovieId = String(movieId).replace(/(-tv)+$/g, "").replace(/-S\d+E\d+$/, "");
+          const heroMatch = heroMoviesData?.heroes?.find((m: any) => {
+            const mIsTv = Boolean(m.isTv || String(m.id || "").endsWith("-tv"));
+            if (isSeries !== mIsTv && /^\d+$/.test(cleanMovieId)) return false;
+            return m.id === movieId || m.id === cleanMovieId || String(m.tmdbId) === cleanMovieId;
+          });
           const combined = [...importedMoviesData, ...allMoviesData];
-          const matchedMovie = passedMovieData || fetchedDetails || heroMatch || combined.find((m: any) => {
+          const localStrict = combined.find((m: any) => {
             const mIsTv = Boolean(m.isTv || String(m.id || "").endsWith("-tv"));
             if (isSeries !== mIsTv) return false;
-            return m.id === movieId || m.id === cleanMovieId || String(m.tmdbId) === cleanMovieId;
-          }) || combined.find((m: any) => m.id === movieId || String(m.tmdbId) === cleanMovieId);
+            return m.id === movieId || m.id === cleanMovieId || String(m.tmdbId) === cleanMovieId || String(m.providerIds?.Tmdb) === cleanMovieId;
+          }) || (!/^\d+$/.test(cleanMovieId) ? combined.find((m: any) => m.id === movieId || m.id === cleanMovieId || String(m.tmdbId) === cleanMovieId) : undefined);
+          const matchedMovie = passedMovieData || fetchedDetails || heroMatch || localStrict;
           let actualTmdbId = passedMovieData?.tmdbId || fetchedDetails?.tmdbId || heroMatch?.tmdbId || matchedMovie?.tmdbId || (matchedMovie?.providerIds?.Tmdb) || cleanMovieId;
           
           if (!forceJellyfin) {
@@ -1668,10 +1750,25 @@ export default function CinemaPlayerView({
             }, 1500 * nextAttempt);
           } else {
             const isTvSeries = isSeries || String(movieId || "").includes("-tv");
-            const heroMatch = heroMoviesData?.heroes?.find((m: any) => m.id === movieId || String(m.tmdbId) === String(movieId));
-            const matchedMovie = passedMovieData || fetchedDetails || heroMatch || allMoviesData.find(m => m.id === movieId || String(m.tmdbId) === String(movieId));
-            const resolvedTmdb = passedMovieData?.tmdbId || fetchedDetails?.tmdbId || heroMatch?.tmdbId || matchedMovie?.tmdbId || String(movieId || "").replace("-tv", "");
-            const cleanId = String(resolvedTmdb).replace("-tv", "");
+            const cleanMId = String(movieId || "").replace(/(-tv)+$/g, "").replace(/-S\d+E\d+$/, "");
+            const heroMatch = heroMoviesData?.heroes?.find((m: any) => {
+              const mIsTv = Boolean(m.isTv || String(m.id || "").endsWith("-tv"));
+              if (isTvSeries !== mIsTv && /^\d+$/.test(cleanMId)) return false;
+              return m.id === movieId || m.id === cleanMId || String(m.tmdbId) === cleanMId;
+            });
+            const localStrict = allMoviesData.find((m: any) => {
+              const mIsTv = Boolean(m.isTv || String(m.id || "").endsWith("-tv"));
+              if (isTvSeries !== mIsTv && /^\d+$/.test(cleanMId)) return false;
+              return m.id === movieId || m.id === cleanMId || String(m.tmdbId) === cleanMId;
+            });
+            const safeFetched = (fetchedDetails && (
+              String(fetchedDetails.id || "").replace(/(-tv)+$/g, "") === cleanMId ||
+              String(fetchedDetails.tmdbId || "") === cleanMId ||
+              (passedMovieData?.tmdbId && String(fetchedDetails.tmdbId || "") === String(passedMovieData.tmdbId))
+            )) ? fetchedDetails : null;
+            const fallbackMovie = passedMovieData || safeFetched || heroMatch || localStrict;
+            const resolvedTmdb = passedMovieData?.tmdbId || safeFetched?.tmdbId || heroMatch?.tmdbId || fallbackMovie?.tmdbId || cleanMId;
+            const cleanId = String(resolvedTmdb).replace(/(-tv)+$/g, "");
             const timeParam = savedRestoreTimeRef.current > 0 ? `&t=${Math.floor(savedRestoreTimeRef.current)}` : "";
             
             const tvState = isTvSeries ? JSON.parse(safeStorage.getItem("classico_tv_state") || "{}")[movieId] || {} : {};
@@ -1722,7 +1819,7 @@ export default function CinemaPlayerView({
 
   // Handle Audio && non-text Subtitle Track changes by reloading stream
   useEffect(() => {
-    if (!playbackInfo) return;
+    if (!playbackInfo || playbackInfo.isIframeEmbed) return;
     
     let currentUrl = playbackInfo.streamUrl;
     if (!currentUrl) return;
@@ -2528,7 +2625,7 @@ export default function CinemaPlayerView({
   }, [volume, muted]);
 
   // Helper to persist playback progress across all matching IDs (cleanId, with -tv, and tmdbId)
-  const persistProgress = useCallback((
+  const writeProgressToStorage = useCallback((
     curTime: number,
     durVal: number,
     seriesMode: boolean,
@@ -2537,10 +2634,6 @@ export default function CinemaPlayerView({
     targetTmdb?: string | null
   ) => {
     if (isNaN(curTime) || curTime < 0) return;
-    savedRestoreTimeRef.current = curTime;
-    setProgress(curTime);
-    if (durVal > 0) setDuration(durVal);
-
     try {
       const cleanMovieId = String(movieId || "").replace(/(-tv)+$/g, "").replace(/-S\d+E\d+$/, "");
       const cleanTmdb = targetTmdb ? String(targetTmdb).replace(/(-tv)+$/g, "").replace(/-S\d+E\d+$/, "") : "";
@@ -2603,6 +2696,21 @@ export default function CinemaPlayerView({
       } catch(e) {}
     } catch(e) {}
   }, [movieId, activeServerIndex, duration, passedMovieData?.tmdbId, fetchedDetails?.tmdbId]);
+
+  const persistProgress = useCallback((
+    curTime: number,
+    durVal: number,
+    seriesMode: boolean,
+    sNum: number,
+    eNum: number,
+    targetTmdb?: string | null
+  ) => {
+    if (isNaN(curTime) || curTime < 0) return;
+    savedRestoreTimeRef.current = curTime;
+    setProgress(prev => (prev === curTime ? prev : curTime));
+    if (durVal > 0) setDuration(prev => (prev === durVal ? prev : durVal));
+    writeProgressToStorage(curTime, durVal, seriesMode, sNum, eNum, targetTmdb);
+  }, [writeProgressToStorage]);
 
   // CinemaOS & CineSrc message event tracking
   useEffect(() => {
@@ -2767,7 +2875,32 @@ export default function CinemaPlayerView({
     return () => window.removeEventListener('message', handleMessage);
   }, [playbackInfo, movieId, activeServerIndex, isTv, isSeries, currentSeason, currentEpisode, season, episode, onClose, duration, persistProgress]);
 
-  // Active progress ticker & unmount persistence for all players (CineSrc, CinemaOS, and backup servers)
+  const latestProgressMetaRef = useRef({
+    isIframeEmbed: false,
+    movieId,
+    isSeries,
+    isTv,
+    currentSeason,
+    currentEpisode,
+    season,
+    episode,
+    duration,
+    writeProgressToStorage
+  });
+  latestProgressMetaRef.current = {
+    isIframeEmbed: Boolean(playbackInfo?.isIframeEmbed),
+    movieId,
+    isSeries,
+    isTv,
+    currentSeason,
+    currentEpisode,
+    season,
+    episode,
+    duration,
+    writeProgressToStorage
+  };
+
+  // Active progress ticker for all iframe players (CineSrc, CinemaOS, VidLink, VidAPI)
   useEffect(() => {
     if (!playbackInfo?.isIframeEmbed) return;
 
@@ -2777,7 +2910,7 @@ export default function CinemaPlayerView({
       const initSec = getResumeSeconds(cleanId, Boolean(isSeries || isTv), currentSeason || season || 1, currentEpisode || episode || 1);
       if (initSec > 0) {
         savedRestoreTimeRef.current = initSec;
-        setProgress(initSec);
+        setProgress(prev => (prev === initSec ? prev : initSec));
       }
     }
 
@@ -2786,7 +2919,6 @@ export default function CinemaPlayerView({
       if (playing && !isIframeLoading && isAdGateUnlocked) {
         const newTime = (savedRestoreTimeRef.current || 0) + 4;
         savedRestoreTimeRef.current = newTime;
-        setProgress(newTime);
         const pTmdbId = movieId ? String(movieId).replace(/-tv$/, "").replace(/-S\d+E\d+$/, "") : null;
         persistProgress(newTime, duration || 0, Boolean(isSeries || isTv), currentSeason || season || 1, currentEpisode || episode || 1, pTmdbId);
       }
@@ -2794,12 +2926,26 @@ export default function CinemaPlayerView({
 
     return () => {
       clearInterval(interval);
-      if (savedRestoreTimeRef.current > 0) {
-        const pTmdbId = movieId ? String(movieId).replace(/-tv$/, "").replace(/-S\d+E\d+$/, "") : null;
-        persistProgress(savedRestoreTimeRef.current, duration || 0, Boolean(isSeries || isTv), currentSeason || season || 1, currentEpisode || episode || 1, pTmdbId);
-      }
     };
   }, [playbackInfo?.isIframeEmbed, playbackInfo?.iframeSrc, activeServerIndex, playing, isIframeLoading, isAdGateUnlocked, movieId, isSeries, isTv, currentSeason, currentEpisode, season, episode, duration, persistProgress]);
+
+  // Flush final watched timestamp to storage only on unmount (never calling React setState during cleanup)
+  useEffect(() => {
+    return () => {
+      const meta = latestProgressMetaRef.current;
+      if (meta.isIframeEmbed && savedRestoreTimeRef.current > 0) {
+        const pTmdbId = meta.movieId ? String(meta.movieId).replace(/-tv$/, "").replace(/-S\d+E\d+$/, "") : null;
+        meta.writeProgressToStorage(
+          savedRestoreTimeRef.current,
+          meta.duration || 0,
+          Boolean(meta.isSeries || meta.isTv),
+          meta.currentSeason || meta.season || 1,
+          meta.currentEpisode || meta.episode || 1,
+          pTmdbId
+        );
+      }
+    };
+  }, []);
 
   // Format second timestamps to MM:SS
   const formatTime = (secs: number) => {
@@ -2886,9 +3032,38 @@ export default function CinemaPlayerView({
     }
   };
 
-  // Find TMDB data for extra details
-  const localMovieData = allMoviesData.find(m => m.id === movieId) || matchedMovie;
-  const movieData = fetchedDetails || passedMovieData || localMovieData;
+  // Find TMDB data for extra details (strictly verified against current movieId/tmdbId)
+  const localMovieData = matchedMovie;
+  const cleanCurrentId = String(movieId || "").replace(/(-tv)+$/g, "").replace(/-S\d+E\d+$/, "");
+  const expectedCurrentTmdb = passedMovieData?.tmdbId || passedMovieData?.providerIds?.Tmdb || localMovieData?.tmdbId || localMovieData?.providerIds?.Tmdb;
+  const isFetchedValid = Boolean(
+    fetchedDetails && (
+      (expectedCurrentTmdb && fetchedDetails.tmdbId && String(fetchedDetails.tmdbId) === String(expectedCurrentTmdb)) ||
+      String(fetchedDetails.id || "").replace(/(-tv)+$/g, "") === cleanCurrentId ||
+      String(fetchedDetails.tmdbId || "") === cleanCurrentId
+    )
+  );
+  const validFetchedDetails = isFetchedValid ? fetchedDetails : null;
+  const movieData = (validFetchedDetails || passedMovieData || localMovieData)
+    ? {
+        ...(localMovieData || {}),
+        ...(passedMovieData || {}),
+        ...(validFetchedDetails || {}),
+        title: passedMovieData?.title || validFetchedDetails?.title || localMovieData?.title,
+        backdropUrl: (validFetchedDetails?.backdropUrl && validFetchedDetails.backdropUrl.trim())
+          || (passedMovieData?.backdropUrl && passedMovieData.backdropUrl.trim())
+          || (localMovieData?.backdropUrl && localMovieData.backdropUrl.trim())
+          || "",
+        posterUrl: (validFetchedDetails?.posterUrl && validFetchedDetails.posterUrl.trim())
+          || (passedMovieData?.posterUrl && passedMovieData.posterUrl.trim())
+          || (localMovieData?.posterUrl && localMovieData.posterUrl.trim())
+          || "",
+        logoUrl: (validFetchedDetails?.logoUrl && validFetchedDetails.logoUrl.trim())
+          || (passedMovieData?.logoUrl && passedMovieData.logoUrl.trim())
+          || (localMovieData?.logoUrl && localMovieData.logoUrl.trim())
+          || "",
+      }
+    : null;
   const cast = movieData?.cast || [];
   const castDetails = (movieData as any)?.castDetails || [];
   const logo = movieData?.logoUrl && movieData.logoUrl.trim() ? movieData.logoUrl.trim() : null;
@@ -2954,7 +3129,7 @@ export default function CinemaPlayerView({
       {/* Background Backdrop with Gradient */}
       {effectiveBackdrop && (
         <div className="absolute inset-0 z-0 pointer-events-none">
-          <img src={effectiveBackdrop} alt="" className="w-full h-[60vh] object-cover opacity-[0.15] mask-image-gradient" style={{ WebkitMaskImage: 'linear-gradient(to bottom, black 0%, transparent 100%)', maskImage: 'linear-gradient(to bottom, black 0%, transparent 100%)' }} />
+          <img key={effectiveBackdrop} src={effectiveBackdrop} referrerPolicy="no-referrer" alt="" className="w-full h-[60vh] object-cover opacity-[0.15] mask-image-gradient" style={{ WebkitMaskImage: 'linear-gradient(to bottom, black 0%, transparent 100%)', maskImage: 'linear-gradient(to bottom, black 0%, transparent 100%)' }} />
         </div>
       )}
       

@@ -121,7 +121,22 @@ export default function MovieDetailView({
   const { isInWatchlist, toggleWatchlist, isFavorite, toggleFavorite, addToHistory } = useAuth();
   const [fullMovie, setFullMovie] = React.useState<Movie>(movie);
   React.useEffect(() => {
-    setFullMovie(movie);
+    setFullMovie(prev => {
+      if (prev === movie) return prev;
+      if (prev.id === movie.id) {
+        // Preserve already-fetched rich fields when parent re-renders
+        return {
+          ...movie,
+          ...prev,
+          backdropUrl: prev.backdropUrl || movie.backdropUrl,
+          posterUrl: prev.posterUrl || movie.posterUrl,
+          seasons: (prev.seasons && prev.seasons.length > 0) ? prev.seasons : movie.seasons,
+          castDetails: (prev.castDetails && prev.castDetails.length > 0) ? prev.castDetails : movie.castDetails,
+          similar: (prev.similar && prev.similar.length > 0) ? prev.similar : movie.similar,
+        };
+      }
+      return movie;
+    });
   }, [movie]);
 
   const notOutInfo = React.useMemo(() => getNotOutYetInfo(fullMovie || movie), [fullMovie, movie]);
@@ -139,18 +154,46 @@ export default function MovieDetailView({
   const [isSeasonDropdownOpen, setIsSeasonDropdownOpen] = React.useState(false);
     
   React.useEffect(() => {
+    const controller = new AbortController();
+    let isMounted = true;
     const isTv = Boolean(movie.isTv || String(movie.id || "").endsWith("-tv"));
-    const rawTmdb = movie.providerIds?.Tmdb || movie.tmdbId || String(movie.id || "").replace(/-tv$/, "");
-    const fetchId = isTv ? `${rawTmdb}-tv` : rawTmdb;
-    fetch(`/api/movie/${fetchId}`)
-      .then(res => res.json())
-      .then(data => {
-        if (data.success && data.movie) {
-          setFullMovie(prev => ({...prev, ...data.movie}));
-        }
+    const knownTmdb = movie.providerIds?.Tmdb || movie.tmdbId;
+    const rawTmdb = knownTmdb || String(movie.id || "").replace(/(-tv)+$/g, "");
+    const fetchId = isTv ? `${String(rawTmdb).replace(/(-tv)+$/g, "")}-tv` : String(rawTmdb).replace(/(-tv)+$/g, "");
+    fetch(`/api/movie/${encodeURIComponent(fetchId)}?type=${isTv ? "tv" : "movie"}`, { signal: controller.signal })
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
       })
-      .catch(console.error);
-  }, [movie.id, movie.isTv]);
+      .then(data => {
+        if (!isMounted || !data?.success || !data?.movie) return;
+        const fetched = data.movie;
+        if (knownTmdb && /^\d+$/.test(String(knownTmdb)) && fetched.tmdbId && String(fetched.tmdbId) !== String(knownTmdb)) {
+          return;
+        }
+        if (movie.isTv !== undefined && Boolean(fetched.isTv) !== Boolean(movie.isTv)) {
+          return;
+        }
+        setFullMovie(prev => {
+          if (String(prev.id) !== String(movie.id)) return prev;
+          return {
+            ...prev,
+            ...fetched,
+            id: prev.id,
+            title: prev.title || fetched.title,
+            backdropUrl: (fetched.backdropUrl && fetched.backdropUrl.trim()) || prev.backdropUrl,
+            posterUrl: (fetched.posterUrl && fetched.posterUrl.trim()) || prev.posterUrl,
+          };
+        });
+      })
+      .catch(err => {
+        if (err?.name !== "AbortError") console.error(err);
+      });
+    return () => {
+      isMounted = false;
+      controller.abort();
+    };
+  }, [movie.id, movie.isTv, movie.tmdbId]);
 
   // Synchronize TV series progress and active season
   React.useEffect(() => {
@@ -169,10 +212,12 @@ export default function MovieDetailView({
     if (fullMovie.seasons && fullMovie.seasons.length > 0) {
       const prog = resolveTvProgress(movie, fullMovie);
       if (prog && fullMovie.seasons.some((s: any) => s.season_number === prog.season)) {
-        setSelectedSeason(prog.season);
-      } else if (!fullMovie.seasons.some((s: any) => s.season_number === selectedSeason)) {
-        const firstValid = fullMovie.seasons.find((s: any) => s.season_number > 0)?.season_number || fullMovie.seasons[0].season_number;
-        setSelectedSeason(firstValid);
+        setSelectedSeason(prev => (prev === prog.season ? prev : prog.season));
+      } else {
+        setSelectedSeason(prev => {
+          if (fullMovie.seasons!.some((s: any) => s.season_number === prev)) return prev;
+          return fullMovie.seasons!.find((s: any) => s.season_number > 0)?.season_number || fullMovie.seasons![0].season_number;
+        });
       }
     }
   }, [fullMovie.seasons]);
@@ -236,11 +281,6 @@ export default function MovieDetailView({
       };
     }
   }, [fullMovie.id, fullMovie.isTv, selectedSeason, fullMovie.seasons]);
-  React.useEffect(() => {
-    if (fullMovie.seasons && fullMovie.seasons.length > 0 && !fullMovie.seasons.find((s: any) => s.season_number === selectedSeason)) {
-      setSelectedSeason(fullMovie.seasons[0].season_number);
-    }
-  }, [fullMovie.seasons]);
   
   const handlePlayEpisode = (seasonNum: number, episodeNum: number) => {
     const isTv = Boolean(fullMovie.isTv || movie.isTv || String(fullMovie.id || "").endsWith("-tv"));

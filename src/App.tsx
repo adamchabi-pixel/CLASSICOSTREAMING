@@ -722,10 +722,12 @@ export default function App() {
 
   const [tmdbCache, setTmdbCache] = useState<Movie[]>(() => {
     try {
-      const saved = localStorage.getItem("classico_tmdb_cache_v3");
+      // Clear legacy v3 cache which could contain cross-contaminated Movie/TV entries
+      localStorage.removeItem("classico_tmdb_cache_v3");
+      const saved = localStorage.getItem("classico_tmdb_cache_v4");
       if (saved) {
-         const parsed = JSON.parse(saved);
-         if (Array.isArray(parsed)) return parsed.filter(Boolean);
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed.filter(Boolean);
       }
       return [];
     } catch (e) {
@@ -930,10 +932,13 @@ export default function App() {
           } else if (parsed[rawK]?.duration) {
             pct = (parsed[rawK].currentTime || 0) / parsed[rawK].duration;
           }
+          const isTvItem = Boolean(parsed[rawK]?.type === "tv" || k.endsWith("-tv") || /-S\d+E\d+$/.test(rawK));
           const baseClean = k.replace(/(-tv)+$/g, "").replace(/-S\d+E\d+$/, "");
+          const canonicalKey = isTvItem ? `${baseClean}-tv` : baseClean;
           if (pct > (newProgressData[k] || 0) || !newProgressData[k]) newProgressData[k] = pct;
-          if (pct > (newProgressData[`${baseClean}-tv`] || 0) || !newProgressData[`${baseClean}-tv`]) newProgressData[`${baseClean}-tv`] = pct;
-          if (pct > (newProgressData[baseClean] || 0) || !newProgressData[baseClean]) newProgressData[baseClean] = pct;
+          if (canonicalKey && (pct > (newProgressData[canonicalKey] || 0) || !newProgressData[canonicalKey])) {
+            newProgressData[canonicalKey] = pct;
+          }
         });
         return newProgressData;
       }
@@ -1037,13 +1042,19 @@ export default function App() {
 
   useEffect(() => {
     if (authWatchlist && authWatchlist.length > 0) {
-      setWatchlist(authWatchlist);
+      setWatchlist(prev => {
+        if (prev.length === authWatchlist.length && prev.every((v, i) => v === authWatchlist[i])) return prev;
+        return authWatchlist;
+      });
     }
   }, [authWatchlist]);
 
   useEffect(() => {
     if (authWatchHistory && authWatchHistory.length > 0) {
-      setHistory(authWatchHistory);
+      setHistory(prev => {
+        if (prev.length === authWatchHistory.length && prev.every((v, i) => v === authWatchHistory[i])) return prev;
+        return authWatchHistory;
+      });
     }
   }, [authWatchHistory]);
 
@@ -1106,9 +1117,14 @@ export default function App() {
       const savedHistory = localStorage.getItem("classico_history");
       if (savedHistory) {
         const hList = JSON.parse(savedHistory) || [];
-        setHistory(hList);
+        if (Array.isArray(hList)) {
+          setHistory(prev => {
+            if (prev.length === hList.length && prev.every((v, i) => v === hList[i])) return prev;
+            return hList;
+          });
+        }
       } else {
-        setHistory([]);
+        setHistory(prev => (prev.length === 0 ? prev : []));
       }
     } catch (e) {}
 
@@ -1149,16 +1165,26 @@ export default function App() {
            pct = parsed[k].currentTime / parsed[k].duration;
          }
          
+         const isTvItem = Boolean(parsed[k]?.type === "tv" || k.endsWith("-tv") || /-S\d+E\d+$/.test(rawK));
          const baseClean = k.replace(/(-tv)+$/g, "").replace(/-S\d+E\d+$/, "");
+         const canonicalKey = isTvItem ? `${baseClean}-tv` : baseClean;
          if (pct > (newProgressData[k] || 0) || !newProgressData[k]) newProgressData[k] = pct;
-         if (pct > (newProgressData[`${baseClean}-tv`] || 0) || !newProgressData[`${baseClean}-tv`]) newProgressData[`${baseClean}-tv`] = pct;
-         if (pct > (newProgressData[baseClean] || 0) || !newProgressData[baseClean]) newProgressData[baseClean] = pct;
+         if (canonicalKey && (pct > (newProgressData[canonicalKey] || 0) || !newProgressData[canonicalKey])) {
+           newProgressData[canonicalKey] = pct;
+         }
       });
 
       if (needsResave) {
         localStorage.setItem("classico_progress", JSON.stringify(parsed));
       }
-      setProgressData(newProgressData);
+      setProgressData(prev => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(newProgressData);
+        if (prevKeys.length === nextKeys.length && nextKeys.every(k => prev[k] === newProgressData[k])) {
+          return prev;
+        }
+        return newProgressData;
+      });
     } catch (e) {
       console.error(e);
     }
@@ -1746,14 +1772,21 @@ export default function App() {
           const map = new Map(prev.map(m => [String(m.id), m]));
           const enriched = { ...movie, id: baseId, isTv };
           map.set(baseId, enriched);
-          map.set(String(movie.id), enriched);
+          const origIdStr = String(movie.id || "");
+          if (origIdStr && (!/^\d+$/.test(origIdStr) || !isTv)) {
+            map.set(origIdStr, enriched);
+          }
           if (rawTmdb) {
-            map.set(String(rawTmdb), enriched);
-            map.set(`${rawTmdb}-tv`, enriched);
+            const cleanTmdb = String(rawTmdb).replace(/(-tv)+$/g, "");
+            if (isTv) {
+              map.set(`${cleanTmdb}-tv`, enriched);
+            } else {
+              map.set(cleanTmdb, enriched);
+            }
           }
           const updated = Array.from(map.values());
           try {
-            localStorage.setItem("classico_tmdb_cache_v3", JSON.stringify(updated));
+            localStorage.setItem("classico_tmdb_cache_v4", JSON.stringify(updated));
           } catch (e) {}
           return updated;
         });
@@ -1881,6 +1914,7 @@ export default function App() {
           castDetails: (existing.castDetails && existing.castDetails.length > 0) ? existing.castDetails : movie.castDetails,
           similar: (existing.similar && existing.similar.length > 0) ? existing.similar : movie.similar,
           seasons: (existing.seasons && existing.seasons.length > 0) ? existing.seasons : movie.seasons,
+          director: (existing.director && existing.director !== "Unknown") ? existing.director : movie.director,
           tagline: existing.tagline || movie.tagline,
           rating: (existing.rating && existing.rating !== "N/A") ? existing.rating : movie.rating,
           description: existing.description || movie.description,
@@ -1931,7 +1965,7 @@ export default function App() {
             results.forEach((m: any) => map.set(m.id, m));
             const newCache = Array.from(map.values());
             try {
-              localStorage.setItem("classico_tmdb_cache_v3", JSON.stringify(newCache));
+              localStorage.setItem("classico_tmdb_cache_v4", JSON.stringify(newCache));
             } catch (e) {}
             return newCache;
           });
@@ -2000,7 +2034,7 @@ export default function App() {
                 formatted.forEach((item: any) => map.set(item.id, item));
                 const newCache = Array.from(map.values());
                 try {
-                  localStorage.setItem("classico_tmdb_cache_v3", JSON.stringify(newCache));
+                  localStorage.setItem("classico_tmdb_cache_v4", JSON.stringify(newCache));
                 } catch (e) {}
                 return newCache;
               });
@@ -2294,15 +2328,13 @@ export default function App() {
     });
     if (match) return match;
 
-    // 3. Fallback: exact id match
-    match = allMovies.find(m => String(m.id) === strId || String(m.id) === clean || String(m.id) === `${cleanWithoutTv}-tv`);
-    if (match) return match;
+    // 3. Cross-type fallback ONLY for non-numeric Jellyfin IDs/slugs where type isn't encoded in the numeric TMDB ID
+    if (!isTvSearch && !/^\d+$/.test(cleanWithoutTv)) {
+      match = allMovies.find(m => String(m.id) === strId || String(m.id) === clean);
+      if (match) return match;
+    }
 
-    // 4. Fallback: tmdbId match
-    match = allMovies.find(m => String(m.tmdbId) === clean || String(m.tmdbId) === cleanWithoutTv);
-    if (match) return match;
-
-    // 5. Fallback: title search (e.g. lanterns)
+    // 4. Fallback: title search (e.g. lanterns)
     const cleanLower = cleanWithoutTv.toLowerCase().trim();
     if (cleanLower.includes("lanterns")) {
       match = allMovies.find(m => (m.title || "").toLowerCase().includes("lanterns"));
@@ -2317,92 +2349,151 @@ export default function App() {
     return findMovieById(targetMovieId) || null;
   }, [targetMovieId, findMovieById]);
 
+  const fetchedTargetIdsRef = useRef<Set<string>>(new Set());
+  const attemptedMissingFetchRef = useRef<Set<string>>(new Set());
+
   // Fetch missing movie data if navigated directly
   useEffect(() => {
-    if (targetMovieId && (!activeMovie || !activeMovie.director || activeMovie.tagline === undefined || !activeMovie.castDetails || (activeMovie.isTv && !activeMovie.seasons))) {
-      setMovieLoadError(null);
-      const isTv = Boolean(activeMovie?.isTv || String(targetMovieId || "").endsWith("-tv") || String(targetMovieId || "").includes("-S"));
-      const tmdbId = activeMovie?.tmdbId || activeMovie?.providerIds?.Tmdb;
-      const cleanTargetId = String(targetMovieId || "").replace(/-tv$/, "").replace(/-S\d+E\d+$/, "");
-      const fetchId = tmdbId ? (isTv ? `${tmdbId}-tv` : String(tmdbId)) : (isTv ? `${cleanTargetId}-tv` : cleanTargetId);
-      
-      let isMounted = true;
-      fetch(`/api/movie/${fetchId}`)
-        .then(res => res.json())
-        .then(data => {
-          if (!isMounted) return;
-          if (data.success && data.movie) {
-            setTmdbCache(prev => {
-              const map = new Map(prev.map(m => [m.id, m]));
-              const updatedMovie = { ...(activeMovie || {}), ...data.movie, id: targetMovieId };
-              map.set(targetMovieId, updatedMovie);
-              if (String(targetMovieId || "").endsWith("-tv")) {
-                map.set(targetMovieId.replace(/-tv$/, ""), updatedMovie);
-              } else if (data.movie.isTv) {
-                map.set(`${targetMovieId}-tv`, updatedMovie);
-              }
-              const newCache = Array.from(map.values());
-              localStorage.setItem("classico_tmdb_cache_v3", JSON.stringify(newCache));
-              return newCache;
-            });
-          } else {
-            if (!activeMovie) {
-              setMovieLoadError(data.error || "Failed to load movie data.");
+    if (!targetMovieId) return;
+    const needsEnrichment = !activeMovie || !activeMovie.director || activeMovie.tagline === undefined || !activeMovie.castDetails || (activeMovie.isTv && !activeMovie.seasons);
+    if (!needsEnrichment) return;
+
+    const dedupeKey = `${targetMovieId}|${activeMovie?.id || ""}|${activeMovie?.tmdbId || ""}`;
+    if (fetchedTargetIdsRef.current.has(dedupeKey)) return;
+    fetchedTargetIdsRef.current.add(dedupeKey);
+
+    setMovieLoadError(prev => (prev !== null ? null : prev));
+    const isTv = Boolean(activeMovie?.isTv || String(targetMovieId || "").endsWith("-tv") || String(targetMovieId || "").includes("-S"));
+    const tmdbId = activeMovie?.tmdbId || activeMovie?.providerIds?.Tmdb;
+    const cleanTargetId = String(targetMovieId || "").replace(/(-tv)+$/g, "").replace(/-S\d+E\d+$/, "");
+    const fetchId = tmdbId
+      ? (isTv ? `${String(tmdbId).replace(/(-tv)+$/g, "")}-tv` : String(tmdbId).replace(/(-tv)+$/g, ""))
+      : (isTv ? `${cleanTargetId}-tv` : cleanTargetId);
+
+    const controller = new AbortController();
+    let isMounted = true;
+    fetch(`/api/movie/${encodeURIComponent(fetchId)}?type=${isTv ? "tv" : "movie"}`, { signal: controller.signal })
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then(data => {
+        if (!isMounted) return;
+        if (data.success && data.movie) {
+          if (tmdbId && /^\d+$/.test(String(tmdbId)) && data.movie.tmdbId && String(data.movie.tmdbId) !== String(tmdbId)) {
+            return;
+          }
+          if (activeMovie?.isTv !== undefined && Boolean(data.movie.isTv) !== Boolean(activeMovie.isTv)) {
+            return;
+          }
+          setTmdbCache(prev => {
+            const map = new Map(prev.map(m => [m.id, m]));
+            const updatedMovie = {
+              ...(activeMovie || {}),
+              ...data.movie,
+              id: targetMovieId,
+              title: activeMovie?.title || data.movie.title,
+              backdropUrl: (data.movie.backdropUrl && data.movie.backdropUrl.trim()) || activeMovie?.backdropUrl || "",
+              posterUrl: (data.movie.posterUrl && data.movie.posterUrl.trim()) || activeMovie?.posterUrl || "",
+            };
+            map.set(targetMovieId, updatedMovie);
+            if (data.movie.isTv) {
+              const cleanKey = String(targetMovieId || "").replace(/(-tv)+$/g, "");
+              map.set(`${cleanKey}-tv`, updatedMovie);
             }
-          }
-        })
-        .catch(err => {
-          if (!isMounted) return;
-          console.error("Error fetching missing movie data:", err);
-          if (!activeMovie) {
-            setMovieLoadError(err.message);
-          }
-        });
-
-      const timer = setTimeout(() => {
-        if (isMounted && !activeMovie) {
-          setMovieLoadError("Unable to load movie details. Please try again.");
+            const newCache = Array.from(map.values());
+            try {
+              localStorage.setItem("classico_tmdb_cache_v4", JSON.stringify(newCache));
+            } catch (e) {}
+            return newCache;
+          });
+        } else if (!activeMovie) {
+          setMovieLoadError(data.error || "Failed to load movie data.");
         }
-      }, 3500);
+      })
+      .catch(err => {
+        if (!isMounted || err?.name === "AbortError") return;
+        console.error("Error fetching missing movie data:", err);
+        if (!activeMovie) {
+          setMovieLoadError(err.message);
+        }
+      });
 
-      return () => {
-        isMounted = false;
-        clearTimeout(timer);
-      };
-    }
-  }, [targetMovieId, activeMovie]);
+    const timer = setTimeout(() => {
+      if (isMounted && !activeMovie) {
+        setMovieLoadError("Unable to load movie details. Please try again.");
+      }
+    }, 3500);
+
+    return () => {
+      isMounted = false;
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [targetMovieId, activeMovie?.id, activeMovie?.tmdbId]);
 
   // Fetch missing history & progress movies on mount so Resume Watching is preserved with complete posters
   useEffect(() => {
     const allCandidateIds = Array.from(new Set([...history, ...Object.keys(progressData)]));
-    if (allCandidateIds.length > 0 && allMovies.length > 0) {
-      const missingIds = allCandidateIds.filter(id => {
-        const m = allMovies.find(x => x.id === id || x.id === String(id) + "-tv" || x.id === String(id).replace("-tv", ""));
-        return !m || (!m.posterUrl && !m.backdropUrl);
+    if (allCandidateIds.length === 0 || allMovies.length === 0) return;
+
+    const toFetch = new Map<string, { fetchKey: string; isTvId: boolean }>();
+    allCandidateIds.forEach(rawId => {
+      const idStr = String(rawId || "").trim();
+      if (!idStr || idStr === "undefined" || idStr === "null") return;
+      const isTvId = idStr.endsWith("-tv") || /-S\d+E\d+$/i.test(idStr);
+      const cleanId = idStr.replace(/-S\d+E\d+$/i, "").replace(/(-tv)+$/g, "");
+      if (!cleanId) return;
+
+      const m = allMovies.find(x => {
+        const xIsTv = Boolean(x.isTv || String(x.id || "").endsWith("-tv"));
+        if (/^\d+$/.test(cleanId) && isTvId !== xIsTv) return false;
+        return (
+          String(x.id) === idStr ||
+          String(x.id) === `${cleanId}-tv` ||
+          String(x.id) === cleanId ||
+          String(x.tmdbId || "") === cleanId ||
+          String((x as any).providerIds?.Tmdb || "") === cleanId
+        );
       });
-      if (missingIds.length > 0) {
-        missingIds.forEach(id => {
-          fetch(`/api/movie/${id}`)
-            .then(res => res.json())
-            .then(data => {
-              if (data.success && data.movie) {
-                setTmdbCache(prev => {
-                  const map = new Map(prev.map(m => [m.id, m]));
-                  map.set(id, { ...data.movie, id });
-                  map.set(String(id).replace(/-tv$/, ""), { ...data.movie, id: String(id).replace(/-tv$/, "") });
-                  if (data.movie.isTv) {
-                    map.set(`${String(id).replace(/-tv$/, "")}-tv`, { ...data.movie, id: `${String(id).replace(/-tv$/, "")}-tv` });
-                  }
-                  const newCache = Array.from(map.values());
-                  localStorage.setItem("classico_tmdb_cache_v3", JSON.stringify(newCache));
-                  return newCache;
-                });
+
+      if (m && (m.posterUrl || m.backdropUrl)) return;
+      const fetchKey = isTvId ? `${cleanId}-tv` : cleanId;
+      if (attemptedMissingFetchRef.current.has(fetchKey)) return;
+      toFetch.set(fetchKey, { fetchKey, isTvId });
+    });
+
+    if (toFetch.size === 0) return;
+
+    toFetch.forEach(({ fetchKey, isTvId }) => {
+      attemptedMissingFetchRef.current.add(fetchKey);
+      fetch(`/api/movie/${encodeURIComponent(fetchKey)}?type=${isTvId ? "tv" : "movie"}`)
+        .then(res => {
+          if (res.status === 404) return null;
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        })
+        .then(data => {
+          if (data && data.success && data.movie) {
+            setTmdbCache(prev => {
+              const map = new Map(prev.map(m => [m.id, m]));
+              const cleanId = fetchKey.replace(/(-tv)+$/g, "");
+              if (data.movie.isTv) {
+                const tvKey = `${cleanId}-tv`;
+                map.set(tvKey, { ...data.movie, id: tvKey });
+              } else {
+                map.set(fetchKey, { ...data.movie, id: fetchKey });
               }
-            })
-            .catch(err => console.error("Failed to fetch missing history/progress movie:", err));
-        });
-      }
-    }
+              const newCache = Array.from(map.values());
+              try {
+                localStorage.setItem("classico_tmdb_cache_v4", JSON.stringify(newCache));
+              } catch (e) {}
+              return newCache;
+            });
+          }
+        })
+        .catch(err => console.warn("Skipped missing history/progress movie:", fetchKey, err?.message || err));
+    });
   }, [history, Object.keys(progressData).length, allMovies.length]);
 
   const handleFinishWatching = (movie: Movie) => {
@@ -3563,6 +3654,7 @@ export default function App() {
             >
               {activeMovie ? (
                 <MovieDetailView
+                  key={activeMovie.id}
                   movie={activeMovie}
                   onBack={goBackOrHome}
                   onSimilarClick={(id) => navigateTo("/movie/" + id)}
@@ -3623,6 +3715,7 @@ export default function App() {
                   }
                   return (
                     <CinemaPlayerView
+                      key={actualId}
                       movieId={actualId}
                       isTv={!!tvMatch || !!(activeMovie as any)?.isTv || String(actualId || "").endsWith("-tv")}
                       season={season}

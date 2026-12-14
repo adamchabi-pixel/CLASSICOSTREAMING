@@ -31,39 +31,50 @@ export default function MovieModal({
   useEffect(() => {
     setFullMovie(movie);
     if (!movie) return;
+    const controller = new AbortController();
+    let isMounted = true;
     const tmdbIdCandidate = movie.providerIds?.Tmdb || movie.tmdbId;
-    const isTvCandidate = movie.isTv;
+    const isTvCandidate = Boolean(movie.isTv || String(movie.id || "").endsWith("-tv"));
     
     const fetchMovieDetails = async () => {
       let data = null;
       try {
-        const movieIdToFetch = tmdbIdCandidate ? (isTvCandidate ? tmdbIdCandidate + "-tv" : tmdbIdCandidate) : movie.id;
+        const cleanTmdb = tmdbIdCandidate ? String(tmdbIdCandidate).replace(/(-tv)+$/g, "") : "";
+        const movieIdToFetch = cleanTmdb ? (isTvCandidate ? cleanTmdb + "-tv" : cleanTmdb) : movie.id;
         if (movieIdToFetch) {
-          const res = await fetch(`/api/movie/${movieIdToFetch}`);
+          const res = await fetch(`/api/movie/${encodeURIComponent(movieIdToFetch)}?type=${isTvCandidate ? "tv" : "movie"}`, { signal: controller.signal });
           if (!res.ok) throw new Error("HTTP " + res.status);
           const text = await res.text();
           data = JSON.parse(text);
-          if (data && data.success && data.movie) {
-            setFullMovie(prev => prev ? {...prev, ...data.movie} : data.movie);
+          if (isMounted && data && data.success && data.movie) {
+            if (cleanTmdb && /^\d+$/.test(cleanTmdb) && data.movie.tmdbId && String(data.movie.tmdbId) !== cleanTmdb) {
+              return;
+            }
+            if (movie.isTv !== undefined && Boolean(data.movie.isTv) !== Boolean(movie.isTv)) {
+              return;
+            }
+            setFullMovie(prev => prev && String(prev.id) === String(movie.id) ? {...prev, ...data.movie, id: prev.id} : prev);
             return;
           }
         }
-      } catch (err) {
+      } catch (err: any) {
+        if (err?.name === "AbortError") return;
         console.error("Movie API failed, trying direct TMDB fallback:", err);
       }
       
       // Fallback for static deployments
-      if (tmdbIdCandidate) {
-        const actualId = tmdbIdCandidate.toString();
+      if (tmdbIdCandidate && isMounted) {
+        const actualId = String(tmdbIdCandidate).replace(/(-tv)+$/g, "");
+        if (!/^\d+$/.test(actualId)) return;
         const tmdbToken = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJhNDZhYjQxYTI5MmZhY2FkZmQ3ZTg1ZjBmZjIxMzEwOSIsIm5iZiI6MTc4NDQxNDMwOS4zNTIsInN1YiI6IjZhNWMwMDY1MjNhOTJiOWM2MTc3OTc2NiIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.5km-ffvJ5u3te9Wz4cv9rIl6QSthypDbCJsBVs9GxVs";
         const url = isTvCandidate 
           ? `https://api.tmdb.org/3/tv/${actualId}?append_to_response=credits,similar,images&include_image_language=en,null&language=en-US` 
           : `https://api.tmdb.org/3/movie/${actualId}?append_to_response=credits,similar,images&include_image_language=en,null&language=en-US`;
         try {
-          const tmdbRes = await fetch(url, { headers: { Authorization: `Bearer ${tmdbToken}`, Accept: "application/json" } });
-          if (!tmdbRes.ok) return;
+          const tmdbRes = await fetch(url, { headers: { Authorization: `Bearer ${tmdbToken}`, Accept: "application/json" }, signal: controller.signal });
+          if (!tmdbRes.ok || !isMounted) return;
           const m = await tmdbRes.json();
-          if (m.id) {
+          if (m.id && isMounted) {
             const castDetails = m.credits?.cast?.slice(0, 8).map((c: any) => ({
                id: String(c.id),
                name: c.name,
@@ -88,15 +99,19 @@ export default function MovieModal({
             const rating = m.vote_average ? m.vote_average.toFixed(1) : undefined;
             const duration = m.runtime ? `${m.runtime} min` : undefined;
             
-            setFullMovie(prev => prev ? {...prev, castDetails, similar, logoUrl, hasLogo: !!logoUrl, director: director || prev.director, tagline: tagline || prev.tagline, rating: rating || prev.rating, duration: duration || prev.duration} : null);
+            setFullMovie(prev => prev && String(prev.id) === String(movie.id) ? {...prev, castDetails, similar, logoUrl, hasLogo: !!logoUrl, director: director || prev.director, tagline: tagline || prev.tagline, rating: rating || prev.rating, duration: duration || prev.duration} : prev);
           }
-        } catch (e) {
-          console.error("TMDB Fallback failed:", e);
+        } catch (e: any) {
+          if (e?.name !== "AbortError") console.error("TMDB Fallback failed:", e);
         }
       }
     };
     
     fetchMovieDetails();
+    return () => {
+      isMounted = false;
+      controller.abort();
+    };
   }, [movie]);
 
   const displayMovie = fullMovie || movie;

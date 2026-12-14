@@ -7,6 +7,7 @@ import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import { importedMoviesData } from "./src/data/imported_movies";
 import { allMoviesData } from "./src/data/all_movies";
+import { heroMoviesData } from "./src/data/hero_movies";
 
 
 function isAnimeOrAdult(m) {
@@ -262,30 +263,41 @@ app.get("/api/movie/:id", async (req, res) => {
   try {
     const { id } = req.params;
     let isTv = id.endsWith('-tv') || req.query.type === 'tv' || req.query.isTv === 'true';
+    let hasExplicitType = id.endsWith('-tv') || req.query.type === 'tv' || req.query.isTv === 'true' || req.query.type === 'movie' || req.query.isTv === 'false';
     let actualId = id.replace(/(-tv)+$/g, '');
-    
-    // Look up if this id belongs to a known series in local data
-    if (!isTv) {
-      const match = importedMoviesData.find(m => m.id === id || m.id === `${id}-tv`) || allMoviesData.find(m => m.id === id || m.id === `${id}-tv`);
-      if (match && match.isTv) {
-        isTv = true;
+
+    const allLocalCatalogs = [
+      ...importedMoviesData,
+      ...allMoviesData,
+      ...(heroMoviesData?.heroes || []),
+    ];
+
+    // Look up exact match in local catalogs (never match `${id}-tv` when `id` is an untyped movie id)
+    const exactMatch = allLocalCatalogs.find((m: any) => {
+      if (!m) return false;
+      const mIsTv = Boolean(m.isTv || String(m.id || "").endsWith("-tv"));
+      if (hasExplicitType && mIsTv !== isTv) return false;
+      return String(m.id) === id || String(m.id) === actualId;
+    });
+
+    if (exactMatch) {
+      if (exactMatch.isTv !== undefined) {
+        isTv = Boolean(exactMatch.isTv);
+        hasExplicitType = true;
+      } else if (!isTv) {
+        hasExplicitType = true;
+      }
+      const resolvedTmdb = exactMatch.tmdbId || exactMatch.providerIds?.Tmdb;
+      if (resolvedTmdb) {
+        actualId = String(resolvedTmdb).replace(/(-tv)+$/g, "");
       }
     }
 
-    // Look up tmdbId if the id is a jellyfin hash
-    if (actualId.length > 20) {
-      let match = importedMoviesData.find(m => m.id === actualId);
-      if (!match) {
-        match = allMoviesData.find(m => m.id === actualId);
+    // If actualId is still not numeric, only search TMDB if it's a readable title slug (never pass raw Jellyfin hex hashes to TMDB!)
+    if (!/^\d+$/.test(actualId)) {
+      if (/^[a-f0-9]{20,}$/i.test(actualId)) {
+        return res.status(404).json({ success: false, error: "Title not found" });
       }
-      if (match && (match.tmdbId || (match.providerIds && match.providerIds.Tmdb))) {
-        actualId = match.tmdbId || match.providerIds.Tmdb;
-        if (match.isTv) isTv = true;
-      }
-    }
-
-    // If actualId is not a numeric TMDB id, search TMDB for the title slug (e.g. lanterns -> 95350)
-    if (isNaN(Number(actualId))) {
       try {
         const cleanQuery = actualId.replace(/[-_]/g, " ").trim();
         const searchUrl = `https://api.tmdb.org/3/search/multi?query=${encodeURIComponent(cleanQuery)}&language=en-US&page=1`;
@@ -299,6 +311,7 @@ app.get("/api/movie/:id", async (req, res) => {
             actualId = String(match.id);
             if (match.media_type === "tv") isTv = true;
             else if (match.media_type === "movie") isTv = false;
+            hasExplicitType = true;
           }
         }
       } catch (err) {
@@ -306,7 +319,10 @@ app.get("/api/movie/:id", async (req, res) => {
       }
     }
 
-    
+    if (!/^\d+$/.test(actualId)) {
+      return res.status(404).json({ success: false, error: "Invalid TMDB ID" });
+    }
+
     let url = isTv 
       ? `https://api.tmdb.org/3/tv/${actualId}?append_to_response=credits,videos,similar,images&include_image_language=en,null&language=en-US`
       : `https://api.tmdb.org/3/movie/${actualId}?append_to_response=credits,videos,similar,images&include_image_language=en,null&language=en-US`;
@@ -315,8 +331,8 @@ app.get("/api/movie/:id", async (req, res) => {
       headers: { "Authorization": `Bearer ${TMDB_ACCESS_TOKEN}`, "Accept": "application/json" }
     });
     
-    // Automatic fallback: if movie 404s, try tv
-    if (!response.ok && !isTv) {
+    // Automatic fallback only when type was not explicitly known
+    if (!response.ok && !isTv && !hasExplicitType) {
       const tvUrl = `https://api.tmdb.org/3/tv/${actualId}?append_to_response=credits,videos,similar,images&include_image_language=en,null&language=en-US`;
       const tvRes = await fetch(tvUrl, {
         headers: { "Authorization": `Bearer ${TMDB_ACCESS_TOKEN}`, "Accept": "application/json" }
@@ -326,8 +342,7 @@ app.get("/api/movie/:id", async (req, res) => {
         isTv = true;
       }
     }
-    // Automatic fallback: if tv 404s, try movie
-    if (!response.ok && isTv) {
+    if (!response.ok && isTv && !hasExplicitType) {
       const movieUrl = `https://api.tmdb.org/3/movie/${actualId}?append_to_response=credits,videos,similar,images&include_image_language=en,null&language=en-US`;
       const movieRes = await fetch(movieUrl, {
         headers: { "Authorization": `Bearer ${TMDB_ACCESS_TOKEN}`, "Accept": "application/json" }
@@ -338,7 +353,12 @@ app.get("/api/movie/:id", async (req, res) => {
       }
     }
     
-    if (!response.ok) throw new Error("TMDB fetch failed");
+    if (!response.ok) {
+      if (response.status === 404) {
+        return res.status(404).json({ success: false, error: "Title not found" });
+      }
+      throw new Error(`TMDB fetch failed (${response.status})`);
+    }
     
     const m = await response.json();
     let director = "Unknown";
@@ -458,19 +478,28 @@ app.get("/api/playback/:id", async (req, res) => {
 app.get("/api/tv/:id/season/:season_number", async (req, res) => {
   try {
     const { id, season_number } = req.params;
-    let cleanId = id.replace("-tv", "");
-    if (cleanId.length > 20 || isNaN(Number(cleanId))) {
-      let match = importedMoviesData.find(m => m.id === cleanId || m.id === id);
-      if (!match) match = allMoviesData.find(m => m.id === cleanId || m.id === id);
+    let cleanId = id.replace(/(-tv)+$/g, "");
+    if (!/^\d+$/.test(cleanId)) {
+      const match = importedMoviesData.find((m: any) => m.id === cleanId || m.id === id)
+        || allMoviesData.find((m: any) => m.id === cleanId || m.id === id)
+        || (heroMoviesData?.heroes || []).find((m: any) => m.id === cleanId || m.id === id);
       if (match && (match.tmdbId || match.providerIds?.Tmdb)) {
-        cleanId = String(match.tmdbId || match.providerIds.Tmdb);
+        cleanId = String(match.tmdbId || match.providerIds.Tmdb).replace(/(-tv)+$/g, "");
       }
+    }
+    if (!/^\d+$/.test(cleanId)) {
+      return res.status(404).json({ success: false, error: "Invalid TV ID" });
     }
     const url = `https://api.tmdb.org/3/tv/${cleanId}/season/${season_number}?language=en-US`;
     const response = await fetch(url, {
       headers: { "Authorization": `Bearer ${TMDB_ACCESS_TOKEN}`, "Accept": "application/json" }
     });
-    if (!response.ok) throw new Error("TMDB fetch failed");
+    if (!response.ok) {
+      if (response.status === 404) {
+        return res.status(404).json({ success: false, error: "Season not found" });
+      }
+      throw new Error(`TMDB fetch failed (${response.status})`);
+    }
     const seasonData = await response.json();
     
     const episodes = (seasonData.episodes || []).map((ep: any) => ({

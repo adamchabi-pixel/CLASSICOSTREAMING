@@ -578,7 +578,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         localStorage.setItem(profileKey, JSON.stringify(loadedProgress));
         localStorage.setItem(userKey, JSON.stringify(loadedProgress));
         if (emailKey) localStorage.setItem(emailKey, JSON.stringify(loadedProgress));
-        window.dispatchEvent(new CustomEvent("classico_progress_updated"));
+        window.dispatchEvent(new CustomEvent("classico_progress_updated", { detail: { source: "auth" } }));
       }
     }
 
@@ -586,6 +586,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // Listen to video player updates during streaming to persist directly to user account and cloud
     const handleProgressUpdate = (event?: any) => {
+      if (event?.detail?.source === "auth") return;
       try {
         const cleanEmail = user.email ? user.email.toLowerCase().trim() : "";
         const userKey = `classico_user_progress_${userId}`;
@@ -598,7 +599,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           localStorage.setItem(profileKey, currentRaw);
           localStorage.setItem(userKey, currentRaw);
           if (emailKey) localStorage.setItem(emailKey, currentRaw);
-          setPlaybackProgress(currentParsed);
+          setPlaybackProgress(prev => {
+            try {
+              if (JSON.stringify(prev) === currentRaw) return prev;
+            } catch {}
+            return currentParsed;
+          });
 
           // INTERPLATFORM CLOUD SYNC:
           // Debounce video updates; flush immediately if player closed / paused
@@ -637,7 +643,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           localStorage.setItem(getStorageKey(userId, profileId, "history"), histRaw);
           localStorage.setItem(`classico_user_history_${userId}`, histRaw);
           if (cleanEmail) localStorage.setItem(`classico_email_history_${cleanEmail}`, histRaw);
-          setWatchHistory(histParsed);
+          setWatchHistory(prev => {
+            try {
+              if (JSON.stringify(prev) === histRaw) return prev;
+            } catch {}
+            return histParsed;
+          });
           queueCloudSync("history", histParsed, false);
 
           if (isTablesReady && Array.isArray(histParsed)) {
@@ -682,7 +693,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 localStorage.setItem("classico_progress", JSON.stringify(merged));
                 return merged;
               });
-              window.dispatchEvent(new CustomEvent("classico_progress_updated"));
+              window.dispatchEvent(new CustomEvent("classico_progress_updated", { detail: { source: "auth" } }));
             }
           }
         } catch (e) {}

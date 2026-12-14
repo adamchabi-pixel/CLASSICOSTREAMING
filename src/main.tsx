@@ -388,25 +388,106 @@ if (typeof window !== "undefined") {
     } else if (isNetlify && url.startsWith("/api/movie/")) {
       return (async () => {
         try {
+          const tmdbHeaders = {
+            "Authorization": `Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJhNDZhYjQxYTI5MmZhY2FkZmQ3ZTg1ZjBmZjIxMzEwOSIsIm5iZiI6MTc4NDQxNDMwOS4zNTIsInN1YiI6IjZhNWMwMDY1MjNhOTJiOWM2MTc3OTc2NiIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.5km-ffvJ5u3te9Wz4cv9rIl6QSthypDbCJsBVs9GxVs`,
+            "Accept": "application/json"
+          };
           const parts = url.split("/api/movie/");
-          const rawId = String(parts[1]?.split("?")[0] || "");
-          let isTv = rawId.endsWith('-tv');
-          const actualId = isTv ? rawId.replace('-tv', '') : rawId;
+          const [rawIdPart, queryPart] = String(parts[1] || "").split("?");
+          const rawId = decodeURIComponent(rawIdPart || "");
+          const qParams = new URLSearchParams(queryPart || "");
+          let isTv = rawId.endsWith('-tv') || qParams.get("type") === "tv" || qParams.get("isTv") === "true";
+          let hasExplicitType = rawId.endsWith('-tv') || qParams.get("type") === "tv" || qParams.get("isTv") === "true" || qParams.get("type") === "movie" || qParams.get("isTv") === "false";
+          let actualId = rawId.replace(/(-tv)+$/g, "");
+
+          // Resolve Jellyfin IDs / local catalog entries before calling TMDB
+          if (!/^\d+$/.test(actualId)) {
+            if (!(window as any).__classicoCatalogPromise) {
+              (window as any).__classicoCatalogPromise = Promise.all([
+                import("./data/imported_movies").then(m => m.importedMoviesData || []).catch(() => []),
+                import("./data/all_movies").then(m => m.allMoviesData || []).catch(() => []),
+                import("./data/hero_movies").then(m => m.heroMoviesData?.heroes || []).catch(() => [])
+              ]).then(([imp, all, heroes]) => [...imp, ...all, ...heroes]);
+            }
+            const localCatalog = await (window as any).__classicoCatalogPromise;
+            const exactMatch = localCatalog.find((entry: any) => {
+              if (!entry) return false;
+              const entryIsTv = Boolean(entry.isTv || String(entry.id || "").endsWith("-tv"));
+              if (hasExplicitType && entryIsTv !== isTv) return false;
+              return String(entry.id) === rawId || String(entry.id) === actualId;
+            });
+            if (exactMatch) {
+              if (exactMatch.isTv !== undefined) {
+                isTv = Boolean(exactMatch.isTv);
+                hasExplicitType = true;
+              } else if (!isTv) {
+                hasExplicitType = true;
+              }
+              const resolvedTmdb = exactMatch.tmdbId || exactMatch.providerIds?.Tmdb;
+              if (resolvedTmdb) {
+                actualId = String(resolvedTmdb).replace(/(-tv)+$/g, "");
+              }
+            }
+          }
+
+          // If still not numeric, only search TMDB for readable title slugs (never pass raw Jellyfin hex hashes to /movie/{id} or /tv/{id}!)
+          if (!/^\d+$/.test(actualId)) {
+            if (/^[a-f0-9]{20,}$/i.test(actualId)) {
+              return new Response(JSON.stringify({ success: false, error: "Title not found" }), { status: 404 });
+            }
+            const cleanQuery = actualId.replace(/[-_]/g, " ").trim();
+            const searchRes = await fetch(`https://api.tmdb.org/3/search/multi?query=${encodeURIComponent(cleanQuery)}&language=en-US&page=1`, { headers: tmdbHeaders });
+            if (searchRes.ok) {
+              const searchData = await searchRes.json();
+              const match = (searchData.results || []).find((r: any) => r.media_type === "tv" || r.media_type === "movie") || searchData.results?.[0];
+              if (match) {
+                actualId = String(match.id);
+                if (match.media_type === "tv") isTv = true;
+                else if (match.media_type === "movie") isTv = false;
+                hasExplicitType = true;
+              }
+            }
+          }
+
+          if (!/^\d+$/.test(actualId)) {
+            return new Response(JSON.stringify({ success: false, error: "Invalid TMDB ID" }), { status: 404 });
+          }
+
           let u = isTv 
-             ? `https://api.tmdb.org/3/tv/${actualId}?append_to_response=credits,videos,similar,images&include_image_language=en,null&language=en-US`
+            ? `https://api.tmdb.org/3/tv/${actualId}?append_to_response=credits,videos,similar,images&include_image_language=en,null&language=en-US`
             : `https://api.tmdb.org/3/movie/${actualId}?append_to_response=credits,videos,similar,images&include_image_language=en,null&language=en-US`;
-          let res = await fetch(u, { headers: { "Authorization": `Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJhNDZhYjQxYTI5MmZhY2FkZmQ3ZTg1ZjBmZjIxMzEwOSIsIm5iZiI6MTc4NDQxNDMwOS4zNTIsInN1YiI6IjZhNWMwMDY1MjNhOTJiOWM2MTc3OTc2NiIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.5km-ffvJ5u3te9Wz4cv9rIl6QSthypDbCJsBVs9GxVs`, "Accept": "application/json" } });
-          if (!res.ok && !isTv) {
+          let res = await fetch(u, { headers: tmdbHeaders });
+          if (!res.ok && !isTv && !hasExplicitType) {
             const tvUrl = `https://api.tmdb.org/3/tv/${actualId}?append_to_response=credits,videos,similar,images&include_image_language=en,null&language=en-US`;
-            const tvRes = await fetch(tvUrl, { headers: { "Authorization": `Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJhNDZhYjQxYTI5MmZhY2FkZmQ3ZTg1ZjBmZjIxMzEwOSIsIm5iZiI6MTc4NDQxNDMwOS4zNTIsInN1YiI6IjZhNWMwMDY1MjNhOTJiOWM2MTc3OTc2NiIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.5km-ffvJ5u3te9Wz4cv9rIl6QSthypDbCJsBVs9GxVs`, "Accept": "application/json" } });
+            const tvRes = await fetch(tvUrl, { headers: tmdbHeaders });
             if (tvRes.ok) {
               res = tvRes;
               isTv = true;
             }
           }
-          if (!res.ok) throw new Error("TMDB failed");
+          if (!res.ok && isTv && !hasExplicitType) {
+            const movieUrl = `https://api.tmdb.org/3/movie/${actualId}?append_to_response=credits,videos,similar,images&include_image_language=en,null&language=en-US`;
+            const movieRes = await fetch(movieUrl, { headers: tmdbHeaders });
+            if (movieRes.ok) {
+              res = movieRes;
+              isTv = false;
+            }
+          }
+          if (!res.ok) {
+            if (res.status === 404) {
+              return new Response(JSON.stringify({ success: false, error: "Title not found" }), { status: 404 });
+            }
+            throw new Error(`TMDB failed (${res.status})`);
+          }
           const m = await res.json();
           const releaseDate = isTv ? m.first_air_date : m.release_date;
+
+          let director = "Unknown";
+          if (isTv) {
+            director = m.created_by?.[0]?.name || m.credits?.crew?.find((c: any) => c.job === "Director" || c.job === "Executive Producer")?.name || "Unknown";
+          } else {
+            director = m.credits?.crew?.find((c: any) => c.job === "Director")?.name || "Unknown";
+          }
 
           const logos = (m.images?.logos || []).filter((l: any) => l.file_path && l.file_path.endsWith('.png'));
           const bestLogo = logos.find((l: any) => l.iso_639_1 === 'en') || logos[0];
@@ -429,7 +510,7 @@ if (typeof window !== "undefined") {
           const trailerUrl = trailer ? `https://www.youtube.com/watch?v=${trailer.key}` : undefined;
           
           const movieData = {
-            id: rawId,
+            id: isTv ? (rawId.endsWith('-tv') ? rawId : `${rawId}-tv`) : rawId,
             trailerUrl: trailerUrl,
             tmdbId: String(m.id),
             imdbId: m.imdb_id || String(m.id),
@@ -445,13 +526,13 @@ if (typeof window !== "undefined") {
             duration: isTv ? (m.episode_run_time?.[0] || 45) : (m.runtime || 120),
             logoUrl: logoUrl,
             hasLogo: !!logoUrl,
-            director: "Unknown",
-            cast: m.credits?.cast?.slice(0, 4).map((c: any) => c.name) || [],
-            castDetails: m.credits?.cast?.slice(0, 8).map((c: any) => ({
+            director: director,
+            cast: m.credits?.cast?.slice(0, 6).map((c: any) => c.name) || [],
+            castDetails: m.credits?.cast?.filter((c: any) => c.profile_path).slice(0, 16).map((c: any) => ({
               id: String(c.id),
               name: c.name,
               role: c.character,
-              imageUrl: c.profile_path ? `https://image.tmdb.org/t/p/w200${c.profile_path}` : undefined
+              imageUrl: `https://image.tmdb.org/t/p/w200${c.profile_path}`
             })) || [],
             similar: m.similar?.results?.slice(0, 8).map((sm: any) => ({
               id: String(sm.id) + (isTv ? "-tv" : ""),
@@ -479,11 +560,33 @@ if (typeof window !== "undefined") {
         try {
           const parts = url.split("/api/tv/");
           const rest = parts[1]?.split("?")[0];
-          const [id, seasonPart, seasonNumber] = (rest || "").split("/");
-          const cleanId = String(id || "").replace("-tv", "");
+          const [id, _seasonPart, seasonNumber] = (rest || "").split("/");
+          let cleanId = String(id || "").replace(/(-tv)+$/g, "");
+          if (!/^\d+$/.test(cleanId)) {
+            if (!(window as any).__classicoCatalogPromise) {
+              (window as any).__classicoCatalogPromise = Promise.all([
+                import("./data/imported_movies").then(m => m.importedMoviesData || []).catch(() => []),
+                import("./data/all_movies").then(m => m.allMoviesData || []).catch(() => []),
+                import("./data/hero_movies").then(m => m.heroMoviesData?.heroes || []).catch(() => [])
+              ]).then(([imp, all, heroes]) => [...imp, ...all, ...heroes]);
+            }
+            const localCatalog = await (window as any).__classicoCatalogPromise;
+            const match = localCatalog.find((entry: any) => entry && (String(entry.id) === id || String(entry.id) === cleanId));
+            if (match && (match.tmdbId || match.providerIds?.Tmdb)) {
+              cleanId = String(match.tmdbId || match.providerIds.Tmdb).replace(/(-tv)+$/g, "");
+            }
+          }
+          if (!/^\d+$/.test(cleanId)) {
+            return new Response(JSON.stringify({ success: false, error: "Invalid TV ID" }), { status: 404 });
+          }
           const u = `https://api.tmdb.org/3/tv/${cleanId}/season/${seasonNumber}?language=en-US`;
           const res = await fetch(u, { headers: { "Authorization": `Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJhNDZhYjQxYTI5MmZhY2FkZmQ3ZTg1ZjBmZjIxMzEwOSIsIm5iZiI6MTc4NDQxNDMwOS4zNTIsInN1YiI6IjZhNWMwMDY1MjNhOTJiOWM2MTc3OTc2NiIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.5km-ffvJ5u3te9Wz4cv9rIl6QSthypDbCJsBVs9GxVs`, "Accept": "application/json" } });
-          if (!res.ok) throw new Error("TMDB failed");
+          if (!res.ok) {
+            if (res.status === 404) {
+              return new Response(JSON.stringify({ success: false, error: "Season not found" }), { status: 404 });
+            }
+            throw new Error(`TMDB failed (${res.status})`);
+          }
           const seasonData = await res.json();
           const episodes = (seasonData?.episodes || []).map((ep: any) => ({
             id: ep.id,

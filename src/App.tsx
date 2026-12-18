@@ -1069,10 +1069,24 @@ export default function App() {
   const [direction, setDirection] = useState(0);
   const [routeScrollPositions, setRouteScrollPositions] = useState<Record<string, number>>({});
     
-  const heroMovies = heroMoviesData.heroes;
+  const [heroMovies, setHeroMovies] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem("classico_dynamic_heroes_v1");
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length >= 2) {
+          const firstId = String(parsed[0]?.tmdbId || parsed[0]?.id || "");
+          const secondId = String(parsed[1]?.tmdbId || parsed[1]?.id || "");
+          if (firstId === "1003596" && secondId === "1170608") {
+            return parsed;
+          }
+        }
+      }
+    } catch (e) {}
+    return heroMoviesData.heroes;
+  });
   const heroMovie: any = heroMovies[currentHeroIndex] || heroMovies[0] || null;
-  const useTextTitleForHero = false;
-  const setUseTextTitleForHero = (val: boolean) => {};
+  const [useTextTitleForHero, setUseTextTitleForHero] = useState(false);
   const isJellyfinLoading = false;
   const jellyfinConfig = null;
 
@@ -1632,7 +1646,7 @@ export default function App() {
     setUseTextTitleForHero(false);
   }, [currentHeroIndex]);
 
-  // Automatic advances interval for dynamic Jellyfin Hero banner collection (16s duration: 3s extra as requested)
+  // Automatic advances interval for Hero banner collection (16s duration)
   useEffect(() => {
     if (heroMovies.length <= 1) return;
     const interval = setInterval(() => {
@@ -1641,6 +1655,175 @@ export default function App() {
     }, 16000);
     return () => clearInterval(interval);
   }, [heroMovies.length]);
+
+  // Dynamically update Hero movies by TMDB popularity ("les plus connu"), keeping Doomsday #1 & Dune 3 #2
+  useEffect(() => {
+    let lastHeroFetch = 0;
+    const PINNED_IDS = ["1003596", "1170608"];
+
+    const applyHeroes = (nextHeroes: any[]) => {
+      if (!Array.isArray(nextHeroes) || nextHeroes.length < 2) return;
+      setHeroMovies((prev) => {
+        const prevIds = prev.map((h: any) => String(h.tmdbId || h.id)).join(",");
+        const nextIds = nextHeroes.map((h: any) => String(h.tmdbId || h.id)).join(",");
+        if (prevIds === nextIds && prev.length === nextHeroes.length) {
+          // Still refresh metadata silently if backdrop/rating changed
+          const sameData = prev.every((h: any, i: number) => h.rating === nextHeroes[i]?.rating && h.backdropUrl === nextHeroes[i]?.backdropUrl);
+          if (sameData) return prev;
+        }
+        return nextHeroes;
+      });
+      setCurrentHeroIndex((prev) => (prev >= nextHeroes.length ? 0 : prev));
+      try {
+        localStorage.setItem("classico_dynamic_heroes_v1", JSON.stringify(nextHeroes));
+        localStorage.setItem("classico_dynamic_heroes_time", String(Date.now()));
+      } catch (e) {}
+    };
+
+    const fetchDynamicHero = async () => {
+      try {
+        const res = await fetch("/api/hero");
+        if (res.ok) {
+          const contentType = res.headers.get("content-type") || "";
+          if (contentType.includes("application/json")) {
+            const data = await res.json();
+            if (data?.success && Array.isArray(data.heroes) && data.heroes.length >= 2) {
+              const firstId = String(data.heroes[0]?.tmdbId || data.heroes[0]?.id || "");
+              const secondId = String(data.heroes[1]?.tmdbId || data.heroes[1]?.id || "");
+              if (firstId === "1003596" && secondId === "1170608") {
+                lastHeroFetch = Date.now();
+                applyHeroes(data.heroes);
+                return;
+              }
+            }
+          }
+        }
+      } catch (err) {
+        // Fallback to direct TMDB fetch below
+      }
+
+      const tmdbToken = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJhNDZhYjQxYTI5MmZhY2FkZmQ3ZTg1ZjBmZjIxMzEwOSIsIm5iZiI6MTc4NDQxNDMwOS4zNTIsInN1YiI6IjZhNWMwMDY1MjNhOTJiOWM2MTc3OTc2NiIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.5km-ffvJ5u3te9Wz4cv9rIl6QSthypDbCJsBVs9GxVs";
+      try {
+        const fetchList = async (url: string) => {
+          const r = await fetch(url, {
+            headers: { Authorization: `Bearer ${tmdbToken}`, Accept: "application/json" }
+          });
+          if (!r.ok) return [];
+          const json = await r.json();
+          return json.results || [];
+        };
+
+        const [pop1, pop2, trend1] = await Promise.all([
+          fetchList("https://api.tmdb.org/3/movie/popular?language=en-US&page=1"),
+          fetchList("https://api.tmdb.org/3/movie/popular?language=en-US&page=2"),
+          fetchList("https://api.tmdb.org/3/trending/movie/day?language=en-US&page=1")
+        ]);
+
+        const staticByTmdbId = new Map((heroMoviesData?.heroes || []).map((h: any) => [String(h.tmdbId || h.id), h]));
+        const seen = new Set<string>(PINNED_IDS);
+        const candidates = [...pop1, ...pop2, ...trend1]
+          .filter((m: any) => {
+            if (!m || !m.id) return false;
+            const idStr = String(m.id);
+            if (seen.has(idStr)) return false;
+            if (isAnimeOrAdult(m)) return false;
+            if (!m.backdrop_path || !m.poster_path) return false;
+            const titleLower = (m.title || m.original_title || "").toLowerCase();
+            if (titleLower.includes("world premiere") || titleLower.includes("making of")) return false;
+            const votes = m.vote_count || 0;
+            const avg = m.vote_average || 0;
+            if (votes < 80 || avg < 5.5) return false;
+            if (m.original_language !== "en" && votes < 150) return false;
+            seen.add(idStr);
+            return true;
+          })
+          .sort((a: any, b: any) => (b.popularity || 0) - (a.popularity || 0))
+          .slice(0, 6);
+
+        const targetIds = [...PINNED_IDS, ...candidates.map((m: any) => String(m.id))];
+        const enriched = (
+          await Promise.all(
+            targetIds.map(async (tmdbId) => {
+              const fallback = staticByTmdbId.get(tmdbId);
+              try {
+                const detailRes = await fetch(
+                  `https://api.themoviedb.org/3/movie/${tmdbId}?append_to_response=credits,images,external_ids&include_image_language=en,null`,
+                  { headers: { Authorization: `Bearer ${tmdbToken}`, Accept: "application/json" } }
+                );
+                if (!detailRes.ok) return fallback || null;
+                const d = await detailRes.json();
+                if (!d || !d.id || !d.backdrop_path) return fallback || null;
+                const logos = (d.images?.logos || []).filter((l: any) => l.file_path).sort((a: any, b: any) => (b.vote_average || 0) - (a.vote_average || 0));
+                const enLogo = logos.find((l: any) => l.iso_639_1 === "en") || logos[0];
+                const logoUrl = enLogo?.file_path ? `https://image.tmdb.org/t/p/w500${enLogo.file_path}` : (fallback?.logoUrl || "");
+                const director = (d.credits?.crew || []).find((c: any) => c.job === "Director")?.name || fallback?.director || "Unknown";
+                const cast = (d.credits?.cast || []).slice(0, 6).map((c: any) => c.name);
+                const voteAvg = typeof d.vote_average === "number" ? Number(d.vote_average.toFixed(1)) : (fallback?.voteAverage || 0);
+                return {
+                  hasLogo: Boolean(logoUrl),
+                  logoUrl,
+                  id: String(d.id),
+                  tmdbId: String(d.id),
+                  imdbId: d.external_ids?.imdb_id || d.imdb_id || fallback?.imdbId || "",
+                  title: d.title || d.original_title || fallback?.title,
+                  originalTitle: d.original_title || d.title || fallback?.originalTitle,
+                  description: d.overview || fallback?.description || "",
+                  posterUrl: d.poster_path ? `https://image.tmdb.org/t/p/w500${d.poster_path}` : (fallback?.posterUrl || ""),
+                  backdropUrl: `https://image.tmdb.org/t/p/original${d.backdrop_path}`,
+                  year: d.release_date ? parseInt(d.release_date.split("-")[0], 10) : (fallback?.year || new Date().getFullYear()),
+                  releaseDate: d.release_date || fallback?.releaseDate || "",
+                  duration: d.runtime ? `${d.runtime} min` : (fallback?.duration || ""),
+                  voteAverage: voteAvg,
+                  rating: voteAvg > 0 ? voteAvg.toFixed(1) : (fallback?.rating || "N/A"),
+                  popularity: typeof d.popularity === "number" ? d.popularity : (fallback?.popularity || 0),
+                  language: d.original_language || fallback?.language || "en",
+                  isTv: false,
+                  status: d.status || fallback?.status || "Released",
+                  genre: (d.genres || []).map((g: any) => g.name),
+                  director,
+                  cast: cast.length > 0 ? cast : (fallback?.cast || []),
+                  tagline: d.tagline || fallback?.tagline || "",
+                  isIframeEmbed: true,
+                  iframeSrc: ""
+                };
+              } catch {
+                return fallback || null;
+              }
+            })
+          )
+        ).filter(Boolean);
+
+        const pinned = enriched
+          .filter((m: any) => PINNED_IDS.includes(String(m.tmdbId || m.id)))
+          .sort((a: any, b: any) => PINNED_IDS.indexOf(String(a.tmdbId || a.id)) - PINNED_IDS.indexOf(String(b.tmdbId || b.id)));
+        const rest = enriched
+          .filter((m: any) => !PINNED_IDS.includes(String(m.tmdbId || m.id)))
+          .sort((a: any, b: any) => (b.popularity || 0) - (a.popularity || 0));
+
+        const finalHeroes = [...pinned, ...rest];
+        if (finalHeroes.length >= 2) {
+          lastHeroFetch = Date.now();
+          applyHeroes(finalHeroes);
+        }
+      } catch (fallbackErr) {
+        console.warn("Direct TMDB hero fetch failed:", fallbackErr);
+      }
+    };
+
+    fetchDynamicHero();
+    const heroInterval = setInterval(fetchDynamicHero, 30 * 60 * 1000);
+    const onHeroVisible = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastHeroFetch > 30 * 60 * 1000) {
+        fetchDynamicHero();
+      }
+    };
+    document.addEventListener("visibilitychange", onHeroVisible);
+
+    return () => {
+      clearInterval(heroInterval);
+      document.removeEventListener("visibilitychange", onHeroVisible);
+    };
+  }, []);
 
 // Load Jellyfin Hero effect removed
 
@@ -1914,9 +2097,9 @@ export default function App() {
           castDetails: (existing.castDetails && existing.castDetails.length > 0) ? existing.castDetails : movie.castDetails,
           similar: (existing.similar && existing.similar.length > 0) ? existing.similar : movie.similar,
           seasons: (existing.seasons && existing.seasons.length > 0) ? existing.seasons : movie.seasons,
-          director: (existing.director && existing.director !== "Unknown") ? existing.director : movie.director,
+          director: (existing.director && existing.director !== "Unknown" && existing.director !== "Trending Now") ? existing.director : movie.director,
           tagline: existing.tagline || movie.tagline,
-          rating: (existing.rating && existing.rating !== "N/A") ? existing.rating : movie.rating,
+          rating: (existing.rating && existing.rating !== "N/A" && existing.rating !== "?") ? existing.rating : movie.rating,
           description: existing.description || movie.description,
         });
       }
